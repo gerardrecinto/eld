@@ -1,0 +1,172 @@
+name: Windows Arm64 check for PR 2773
+on:
+  push:
+    branches: [win-check-2773]
+permissions:
+  contents: read
+jobs:
+  build-windows:
+    name: Windows-Arm64-Ninja
+    runs-on: windows-11-arm
+    timeout-minutes: 350
+    env:
+      ELD_REF: 06e4f27ec60fb5b9c8cd669594e9494dcd22a0dd
+      MSVC_TOOLSET: '14.44'
+    steps:
+      - name: Disable Microsoft Defender real-time scanning
+        shell: pwsh
+        run: Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
+
+      - name: Map Git usr/bin to a space-free drive and prepend to PATH
+        shell: pwsh
+        run: |
+          subst P: "C:\Program Files\Git\usr\bin"
+          'P:\' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 #v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Report Python version
+        shell: bash
+        run: echo "::notice::Using Python $(python --version) from $(which python)"
+
+      - name: Checkout llvm-project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: llvm/llvm-project
+          ref: main
+          path: nightly/llvm-project
+          persist-credentials: false
+
+      - name: Checkout eld
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: gerardrecinto/eld
+          ref: ${{ env.ELD_REF }}
+          path: nightly/llvm-project/llvm/tools/eld
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Ensure ATL for the pinned Arm64 MSVC toolset
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsInstall = & $vswhere -latest -products '*' -property installationPath
+          if (-not $vsInstall) {
+            throw 'Could not find a Visual Studio installation.'
+          }
+
+          # LLVM's DIA support needs ATL from the same toolset as the compiler.
+          $atlRoot = Join-Path $vsInstall "VC\Tools\MSVC\$env:MSVC_TOOLSET.*\atlmfc"
+          $atlHeader = Join-Path $atlRoot 'include\atlbase.h'
+          $atlLibrary = Join-Path $atlRoot 'lib\arm64\atls.lib'
+          if ((Test-Path $atlHeader) -and (Test-Path $atlLibrary)) {
+            Write-Output "ATL for MSVC $env:MSVC_TOOLSET Arm64 is already installed."
+            exit 0
+          }
+
+          $vsInstaller = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\setup.exe'
+          $installerArgs = @(
+            'modify', '--installPath', "`"$vsInstall`"",
+            '--add', 'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL.ARM64',
+            '--quiet', '--norestart'
+          )
+          $installation = Start-Process -FilePath $vsInstaller -ArgumentList $installerArgs -Wait -PassThru
+          if ($installation.ExitCode -notin @(0, 3010)) {
+            throw "Installing Arm64 ATL failed with exit code $($installation.ExitCode)."
+          }
+          if (-not ((Test-Path $atlHeader) -and (Test-Path $atlLibrary))) {
+            throw "ATL headers or Arm64 libraries are missing for MSVC $env:MSVC_TOOLSET after installation."
+          }
+          Write-Output "Installed ATL for MSVC $env:MSVC_TOOLSET Arm64."
+
+      # Ninja needs the MSVC compiler and SDK paths in its environment. Each
+      # Actions step gets a fresh shell, so pass VsDevCmd's environment forward.
+      - name: Load MSVC compiler and SDK paths
+        shell: pwsh
+        env:
+          MSVC_ARCH: ARM64
+        run: |
+          # Find the Visual Studio installation provided by this runner image.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsInstall = & $vswhere -latest -products '*' -property installationPath
+          if (-not $vsInstall) {
+            throw 'Could not find a Visual Studio installation.'
+          }
+
+          $vsDevCmd = Join-Path $vsInstall 'Common7\Tools\VsDevCmd.bat'
+          if (-not (Test-Path $vsDevCmd)) {
+            throw "Could not find VsDevCmd.bat at $vsDevCmd"
+          }
+
+          # Configure the MSVC tools for the matrix target architecture.
+          # `set` prints the environment so PowerShell can transfer it to later steps.
+          $targetArch = if ($env:MSVC_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
+          $toolsetArg = if ($env:MSVC_TOOLSET) { " -vcvars_ver=$env:MSVC_TOOLSET" } else { '' }
+          $devEnvCommand = "call `"$vsDevCmd`" -arch=$targetArch -host_arch=$targetArch$toolsetArg && set"
+          $devEnv = & cmd.exe /d /c $devEnvCommand 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            $details = $devEnv -join [Environment]::NewLine
+            throw "VsDevCmd.bat failed for architecture ${targetArch}: $details"
+          }
+
+          # Forward NAME=VALUE entries through GITHUB_ENV. Skip cmd.exe's
+          # pseudo-variables and GitHub's reserved GITHUB_*/RUNNER_* variables.
+          foreach ($line in $devEnv) {
+            $separator = $line.IndexOf('=')
+            if ($separator -le 0) {
+              continue
+            }
+            $name = $line.Substring(0, $separator)
+            if ($name -match '^(GITHUB_|RUNNER_)') {
+              continue
+            }
+            "$name=$($line.Substring($separator + 1))" >> $env:GITHUB_ENV
+          }
+
+      - name: Configure CMake with Ninja
+        working-directory: nightly
+        shell: bash
+        run: |
+          mkdir -p obj
+          cd obj
+          cmake -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON \
+            -DLLVM_ENABLE_PROJECTS="llvm;clang" \
+            -DCLANG_ENABLE_CIR=OFF \
+            -DLLVM_ENABLE_ASSERTIONS=ON \
+            -DLLVM_TARGETS_TO_BUILD="ARM;AArch64;RISCV;Hexagon;X86" \
+            -DELD_TARGETS_TO_BUILD='ARM;AArch64;RISCV;Hexagon;X86;Template' \
+            ../llvm-project/llvm
+
+      - name: Build
+        id: build
+        working-directory: nightly/obj
+        shell: bash
+        run: cmake --build . --config Release
+
+      - name: Install PyYAML
+        shell: bash
+        run: |
+          echo "Installing dependencies using $(python --version) at $(which python)"
+          python -m pip install pyyaml psutil
+
+      - name: Run tests
+        working-directory: nightly/obj
+        shell: bash
+        run: cmake --build . --config Release --target check-eld
+
+      - name: Repeat VisitInputArchivePostLto 20 times
+        if: always()
+        working-directory: nightly/obj
+        shell: bash
+        run: |
+          lit=$(ls tools/eld/test/llvm-lit-hexagon-default*| head -1)
+          cfg=$(ls -d tools/eld/test/Hexagon*default*config | head -1)
+          fail=0
+          for i in $(seq 20); do python "$lit" --filter=VisitInputArchivePostLto -v "$cfg" || fail=$((fail+1)); done
+          echo "::notice::VisitInputArchivePostLto failed $fail of 20"
+          [ $fail = 0 ]
